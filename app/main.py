@@ -1,4 +1,5 @@
 import logging
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +13,7 @@ from app.routers.spectrogram import router as spectrogram_router
 from app.routers.download import router as download_router
 from app.routers.psd import router as psd_router
 from app.routers.hvsr import router as hvsr_router
+
 
 setup_logging()
 
