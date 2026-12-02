@@ -1,0 +1,8 @@
+# Tooling pengembangan (tidak dibutuhkan untuk menjalankan server).
+#   python -m pip install -r requirements-dev.txt
+#   python -m pytest
+#   python -m pip_audit -r requirements.txt
+-r requirements.txt
+pip-audit==2.10.1
+pytest==9.2.0
+httpx==0.29.0

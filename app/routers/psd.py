@@ -3,19 +3,16 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from obspy import UTCDateTime
+from obspy import Stream, UTCDateTime
 
 from app.core.database import get_db
 from app.core.config import PPSD_LENGTH_SECONDS, PPSD_OVERLAP
 from app.services.waveform_provider_service import get_waveform
-from app.services.waveform_service import (
-    WaveformDownloadError,
-    WaveformNoDataError,
-)
 from app.services.persistent_instrument_response_cache import (
     resolve_instrument_response,
 )
 from app.services.psd_service import compute_psd_image
+from app.services.trace_selection import matching_traces, select_trace
 from app.services.ttl_cache import make_cache_key, psd_cache
 from app.services.upload_storage import (
     get_stream as get_upload_stream,
@@ -47,150 +44,82 @@ def get_psd(
     - Waveform dari cache existing (get_waveform / session upload).
     - Instrument response dari StationXML/Inventory yang sudah di-cache.
     - Output PNG base64 (mekanisme image seperti spectrogram).
+
+    Error dipetakan terpusat di app.main (ValueError -> 400,
+    WaveformNoDataError -> 404, WaveformDownloadError -> 502).
     """
-    try:
-        logger.info(
-            "PSD %s.%s %s %s -> %s",
-            network, station, channel, start_time, end_time,
-        )
+    logger.info(
+        "PSD %s.%s %s %s -> %s",
+        network, station, channel, start_time, end_time,
+    )
 
-        if session_id:
-            stream = get_upload_stream(session_id)
-            if stream is None:
-                raise HTTPException(
-                    404, "Upload session not found."
-                )
-            # Sama seperti FDSN (waveform_provider_service._assemble_and_trim)
-            # dan endpoint display upload (upload.get_upload_waveform):
-            # gabung per channel dan pertahankan gap sebagai masked trace,
-            # supaya satu station+channel SELALU 1 logical waveform (1
-            # trace), bukan beberapa trace terpisah per segmen kontinu.
-            # obspy.read() pada MiniSEED yang punya gap nyata mengembalikan
-            # banyak Trace terpisah untuk channel yang sama; tanpa merge
-            # ini, seleksi trace di bawah hanya mengambil segmen PERTAMA
-            # (sering terlalu pendek untuk PPSD -> 400), dan gap tidak
-            # pernah terlihat oleh PPSD sebagai satu waveform utuh.
-            # Merge dilakukan pada SALINAN stream — sesi upload asli
-            # (dipakai processing/validation/export) tidak berubah.
-            stream = stream.copy()
-            stream.merge(method=1, fill_value=None)
-            inventory = get_upload_inventory(session_id)
-            if inventory is None:
-                raise ValueError(
-                    "StationXML belum di-upload untuk PSD."
-                )
-        else:
-            stream = get_waveform(
-                db=db,
-                network=network,
-                station=station,
-                location=location,
-                channel=channel,
-                start_time=start_time,
-                end_time=end_time,
+    if session_id:
+        stream = get_upload_stream(session_id)
+        if stream is None:
+            raise HTTPException(404, "Upload session not found.")
+        # Sama seperti FDSN dan endpoint display upload: gabung per
+        # channel dan pertahankan gap sebagai masked trace, supaya satu
+        # station+channel SELALU 1 logical waveform (1 trace), bukan
+        # beberapa segmen (segmen pertama sering terlalu pendek untuk
+        # PPSD). Merge dilakukan pada SALINAN trace yang cocok saja
+        # (bukan seluruh file upload) — sesi upload asli tidak berubah.
+        stream = Stream(traces=[
+            tr.copy()
+            for tr in matching_traces(
+                stream, network, station, location, channel
             )
-            inventory = resolve_instrument_response(
-                network, station
-            )
-
+        ])
+        stream.merge(method=1, fill_value=None)
+        inventory = get_upload_inventory(session_id)
         if inventory is None:
-            raise ValueError(
-                "Instrument response tidak tersedia untuk PSD."
-            )
-
-        trace = None
-        for tr in stream:
-            tr_location = tr.stats.location or "--"
-            if (
-                tr.stats.channel == channel
-                and (
-                    network in ("*", "", None)
-                    or (tr.stats.network or "") == network
-                )
-                and (
-                    station in ("*", "", None)
-                    or (tr.stats.station or "") == station
-                )
-                and (
-                    location in ("*", None)
-                    or tr_location == (location or "--")
-                )
-            ):
-                trace = tr
-                break
-
-        if trace is None:
-            raise HTTPException(
-                404, f"Channel '{channel}' not found in waveform."
-            )
-
-        if trim_start and trim_end:
-            trace = trace.copy()
-            trace.trim(
-                UTCDateTime(trim_start),
-                UTCDateTime(trim_end),
-            )
-
-        # Cache RAM (ephemeral) — HIT tanpa recompute. Parameter config
-        # yang memengaruhi hasil (PPSD_LENGTH_SECONDS, PPSD_OVERLAP) ikut
-        # dalam key agar perubahan konfigurasi tidak memakai hasil lama.
-        cache_key = make_cache_key(
-            network, station, location, channel,
-            start_time, end_time, trim_start, trim_end, session_id,
-            PPSD_LENGTH_SECONDS, PPSD_OVERLAP,
-            # StationXML session bisa diganti: revisi masuk key supaya
-            # PSD lama (response lama) tidak dipakai ulang.
-            get_upload_revision(session_id) if session_id else "",
+            raise ValueError("StationXML belum di-upload untuk PSD.")
+    else:
+        stream = get_waveform(
+            db=db,
+            network=network,
+            station=station,
+            location=location,
+            channel=channel,
+            start_time=start_time,
+            end_time=end_time,
         )
-        cached = psd_cache.get(cache_key)
-        if cached is not None:
-            logger.info(
-                "PSD CACHE HIT %s.%s %s", network, station, channel,
-            )
-            return {
-                "network": trace.stats.network or network,
-                "station": trace.stats.station or station,
-                "location": trace.stats.location or location,
-                "channel": trace.stats.channel,
-                "psd_image": cached,
-            }
+        inventory = resolve_instrument_response(network, station)
 
-        psd_image = compute_psd_image(trace, inventory)
-        psd_cache.put(cache_key, psd_image)
-        logger.info(
-            "PSD CACHE PUT %s.%s %s", network, station, channel,
-        )
+    if inventory is None:
+        raise ValueError("Instrument response tidak tersedia untuk PSD.")
 
-        return {
-            "network": trace.stats.network or network,
-            "station": trace.stats.station or station,
-            "location": trace.stats.location or location,
-            "channel": trace.stats.channel,
-            "psd_image": psd_image,
-        }
-
-    except WaveformNoDataError as exc:
-        logger.exception(
-            "PSD no data %s.%s %s %s -> %s",
-            network, station, channel, start_time, end_time,
-        )
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        logger.exception(
-            "PSD invalid %s.%s %s %s -> %s",
-            network, station, channel, start_time, end_time,
-        )
-        raise HTTPException(status_code=400, detail=str(exc))
-    except HTTPException:
-        raise
-    except WaveformDownloadError as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
-    except Exception:
-        logger.exception(
-            "PSD failed %s.%s %s %s -> %s",
-            network, station, channel, start_time, end_time,
-        )
+    trace = select_trace(stream, network, station, location, channel)
+    if trace is None:
         raise HTTPException(
-            status_code=500,
-            detail="Internal server error. See backend log.",
+            404, f"Channel '{channel}' not found in waveform."
         )
+
+    if trim_start and trim_end:
+        trace = trace.copy()
+        trace.trim(UTCDateTime(trim_start), UTCDateTime(trim_end))
+
+    identity = {
+        "network": trace.stats.network or network,
+        "station": trace.stats.station or station,
+        "location": trace.stats.location or location,
+        "channel": trace.stats.channel,
+    }
+
+    # Cache RAM (ephemeral) — HIT tanpa recompute. Parameter config yang
+    # memengaruhi hasil (PPSD_LENGTH_SECONDS, PPSD_OVERLAP) dan revisi
+    # StationXML session ikut dalam key agar hasil lama tidak dipakai.
+    cache_key = make_cache_key(
+        network, station, location, channel,
+        start_time, end_time, trim_start, trim_end, session_id,
+        PPSD_LENGTH_SECONDS, PPSD_OVERLAP,
+        get_upload_revision(session_id) if session_id else "",
+    )
+    cached = psd_cache.get(cache_key)
+    if cached is not None:
+        logger.info("PSD CACHE HIT %s.%s %s", network, station, channel)
+        return {**identity, "psd_image": cached}
+
+    psd_image = compute_psd_image(trace, inventory)
+    psd_cache.put(cache_key, psd_image)
+    logger.info("PSD CACHE PUT %s.%s %s", network, station, channel)
+    return {**identity, "psd_image": psd_image}

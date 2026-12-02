@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.models.download import MiniSeedDownloadRequest
 from app.services.miniseed_export_service import (
+    UploadSessionNotFoundError,
     apply_export_trim,
     format_filename,
     load_export_stream,
@@ -66,20 +67,10 @@ def download_miniseed(
                 )
             },
         )
-    except HTTPException:
-        raise
-    except LookupError as error:
-        logger.exception(
-            "Download MiniSEED not found: %s",
-            getattr(request, "source", "unknown"),
-        )
+    except UploadSessionNotFoundError as error:
+        logger.warning("Download MiniSEED: %s", error)
         raise HTTPException(404, str(error))
-    except ValueError as error:
-        logger.exception(
-            "Download MiniSEED invalid: %s",
-            getattr(request, "source", "unknown"),
-        )
-        raise HTTPException(400, str(error))
+    # ValueError -> 400, WaveformNoDataError -> 404, dst: app.main.
 
 
 @router.get("/stationxml")

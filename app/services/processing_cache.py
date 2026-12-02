@@ -3,8 +3,6 @@ import threading
 import time
 from collections import OrderedDict
 
-from obspy import Stream
-
 from app.core.config import (
     PROCESSING_CACHE_TTL_SECONDS,
     PROCESSING_CACHE_MAX_ENTRIES,

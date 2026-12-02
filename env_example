@@ -14,6 +14,17 @@ MAX_DISPLAY_POINTS=150000
 CACHE_WINDOW_SECONDS=3600
 HOURLY_CACHE_CLEAR_TIME=00:00
 CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,https://viewer.example.com
+# Dokumentasi API interaktif (/docs, /redoc, /openapi.json). false di server
+# produksi (daftar endpoint tidak terbuka untuk publik); true saat development.
+# Nilai true: true/1/yes/on (huruf besar-kecil bebas); selain itu = false.
+# Default bila tidak diisi: true.
+ENABLE_API_DOCS=false
+# Spectrogram besar (sel frekuensi x waktu > nilai ini; pada 100 Hz kira-kira
+# rentang > 3 jam) dihitung per potongan dan baris frekuensinya diperkecil ke
+# resolusi layar (nilai maksimum per kelompok) -> spectrogram 1 hari ~290 MB
+# RAM, bukan ~1.3 GB. Di bawah nilai ini gambar identik dengan sebelumnya.
+# Integer >= 0. 0 = selalu resolusi penuh (perilaku lama).
+SPECTROGRAM_MAX_CELLS=8000000
 
 
 # --- Cache window waveform (BARU, 2026-12-02) ---

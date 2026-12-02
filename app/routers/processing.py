@@ -2,18 +2,13 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
-from obspy import Stream, UTCDateTime
 
 from app.core.database import get_db
 from app.models.processing import ProcessRequest
 from app.services.processing_service import (
     process_waveform_per_channel,
 )
-from app.services.waveform_service import (
-    trace_to_json,
-    WaveformDownloadError,
-    WaveformNoDataError,
-)
+from app.services.waveform_service import trace_to_json
 
 from app.services.waveform_provider_service import (
     get_waveform,
@@ -73,135 +68,81 @@ def process(
         request: ProcessRequest,
         db: Session = Depends(get_db),
     ):
-    try:
-        logger.info(
-            "Process %s.%s %s (%s -> %s) ops=%s",
-            request.network, request.station,
-            request.channel, request.start_time, request.end_time,
-            [op.type for op in request.operations],
-        )
-        if request.session_id:
-            stream = get_upload_stream(request.session_id)
-            if stream is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail=(
-                        "Upload session not found. "
-                        "The session may have expired or "
-                        "been cleared. Please re-upload "
-                        "the MiniSEED file."
-                    ),
-                )
-        else:
-            stream = get_waveform(
-                db=db,
-                network=request.network,
-                station=request.station,
-                location=request.location,
-                channel=request.channel,
-                start_time=request.start_time,
-                end_time=request.end_time,
+    """
+    Jalankan pipeline operasi (filter/trim/instrument correction).
+
+    Error dipetakan terpusat di app.main. ValueError (termasuk kegagalan
+    validasi per-channel, mis. Nyquist) -> 400 untuk SELURUH request
+    (all-or-nothing, belum partial-per-channel).
+    """
+    logger.info(
+        "Process %s.%s %s (%s -> %s) ops=%s",
+        request.network, request.station,
+        request.channel, request.start_time, request.end_time,
+        [op.type for op in request.operations],
+    )
+    if request.session_id:
+        stream = get_upload_stream(request.session_id)
+        if stream is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "Upload session not found. "
+                    "The session may have expired or "
+                    "been cleared. Please re-upload "
+                    "the MiniSEED file."
+                ),
             )
+    else:
+        stream = get_waveform(
+            db=db,
+            network=request.network,
+            station=request.station,
+            location=request.location,
+            channel=request.channel,
+            start_time=request.start_time,
+            end_time=request.end_time,
+        )
 
-        response_traces = []
+    # Context untuk operation handler. Instrument Correction membutuhkan
+    # inventory/response (Local session StationXML vs FDSN level="response").
+    context = {
+        "inventory": _resolve_inventory(request, db),
+    }
 
-        # Context untuk operation handler. Instrument Correction
-        # membutuhkan inventory/response — di-resolve di sini
-        # (Local session StationXML vs FDSN level="response").
-        context = {
-            "inventory": _resolve_inventory(request, db),
-        }
+    # Cache info untuk ProcessingCache — dipakai pipeline untuk snapshot
+    # SEBELUM operation mahal dan oleh generator untuk cek cache hit.
+    cache_info = {
+        "network": request.network,
+        "station": request.station,
+        "start_time": request.start_time,
+        "end_time": request.end_time,
+        # Pisahkan cache per sumber data: Local upload memakai
+        # "<session_id>:<revision>" agar dua upload berbeda (atau upload
+        # yang diperbarui) tidak berbagi hasil cache.
+        "scope": (
+            f"{request.session_id}:"
+            f"{get_upload_revision(request.session_id)}"
+            if request.session_id
+            else "fdsn"
+        ),
+    }
 
-        # Cache info untuk ProcessingCache — dipakai oleh
-        # pipeline untuk membuat snapshot SEBELUM operation mahal
-        # dan oleh generator untuk cek cache hit.
-        cache_info = {
-            "network": request.network,
-            "station": request.station,
-            "start_time": request.start_time,
-            "end_time": request.end_time,
-            # Pisahkan cache per sumber data: Local upload memakai
-            # "<session_id>:<revision>" agar dua upload berbeda (atau
-            # upload yang diperbarui) tidak berbagi hasil cache.
-            "scope": (
-                f"{request.session_id}:"
-                f"{get_upload_revision(request.session_id)}"
-                if request.session_id
-                else "fdsn"
-            ),
-        }
-
-        # Sequential Per-Channel: process_waveform_per_channel()
-        # adalah generator - tiap iterasi cuma SATU channel yang
-        # "in flight" di memori. trace_to_json() (serialize +
-        # Time Bucket decimation) dipanggil SEGERA per channel,
-        # sebelum generator lanjut ke channel berikutnya dan
-        # melepas referensi channel ini (lihat
-        # processing_service.py). Decimation berjalan di sini,
-        # PALING AKHIR - SETELAH seluruh operasi pada channel ini
-        # selesai diproses.
+    # Sequential Per-Channel: process_waveform_per_channel() adalah
+    # generator — tiap iterasi cuma SATU channel "in flight" di memori.
+    # trace_to_json() (serialize + Time Bucket decimation) dipanggil SEGERA
+    # per channel, PALING AKHIR setelah seluruh operasi channel itu selesai.
+    response_traces = [
+        trace_to_json(processed_trace, request.max_points)
         for processed_trace in process_waveform_per_channel(
             stream=stream,
             operations=request.operations,
             context=context,
             cache_info=cache_info,
-        ):
-            response_traces.append(
-                trace_to_json(
-                    processed_trace,
-                    request.max_points,
-                )
-            )
+        )
+    ]
 
-        return {
-            "station": request.station,
-            "traces": response_traces,
-        }
-
-    except HTTPException:
-        # HTTPException yang sengaja dilempar (mis. 404 session upload)
-        # harus diteruskan apa adanya, bukan berubah menjadi 500.
-        raise
-
-    except WaveformNoDataError as exc:
-        logger.exception(
-            "Processing no data %s.%s (%s -> %s)",
-            request.network, request.station,
-            request.start_time, request.end_time,
-        )
-        raise HTTPException(
-            status_code=404,
-            detail=str(exc),
-        )
-
-    except WaveformDownloadError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc),
-        )
-
-    except ValueError as exc:
-        # Termasuk kegagalan validasi per-channel (mis. Nyquist
-        # gagal di satu channel) - technical debt yang sudah kita
-        # sepakati: kalau satu channel gagal, SELURUH request ini
-        # gagal (all-or-nothing), belum partial-per-channel.
-        logger.exception(
-            "Processing invalid %s.%s (%s -> %s): %s",
-            request.network, request.station,
-            request.start_time, request.end_time, exc,
-        )
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        )
-
-    except Exception as exc:
-        logger.exception(
-            "Processing failed %s.%s (%s -> %s): %s",
-            request.network, request.station,
-            request.start_time, request.end_time, exc,
-        )
-        raise HTTPException(
-            status_code=500,
-            detail="Internal server error. See backend log.",
-        )
+    return {
+        "station": request.station,
+        "traces": response_traces,
+    }

@@ -14,6 +14,21 @@ _LOG_FORMAT = (
 _configured = False
 
 
+class _SingleLineFormatter(logging.Formatter):
+    """
+    Escape CR/LF di bagian PESAN log. Parameter request (station,
+    channel, waktu, nama file) ikut ditulis ke log; tanpa escape, input
+    berisi newline bisa memalsukan baris log baru. Traceback exception
+    tetap multi-baris (bukan bagian pesan).
+    """
+
+    def formatMessage(self, record):
+        record.message = (
+            record.message.replace("\r", "\\r").replace("\n", "\\n")
+        )
+        return super().formatMessage(record)
+
+
 def setup_logging(level=logging.INFO):
     """
     Konfigurasi logging backend.
@@ -38,7 +53,7 @@ def setup_logging(level=logging.INFO):
     root = logging.getLogger()
     root.setLevel(level)
 
-    formatter = logging.Formatter(_LOG_FORMAT)
+    formatter = _SingleLineFormatter(_LOG_FORMAT)
 
     file_handler = RotatingFileHandler(
         LOG_FILE,

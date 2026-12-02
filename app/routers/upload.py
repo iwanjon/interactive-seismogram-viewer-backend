@@ -4,7 +4,6 @@ import logging
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 
 from obspy import read, read_inventory
-from obspy.clients.fdsn.header import FDSNNoDataException
 
 from app.core.config import MAX_STATIONXML_BYTES, MAX_UPLOAD_BYTES
 from app.services.upload_storage import (

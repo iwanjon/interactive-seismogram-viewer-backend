@@ -23,7 +23,7 @@ Repository ini menggunakan Python 3.11 dan dependency yang dikunci di
 `requirements.txt`.
 
 ```powershell
-py -3.11 -m venv .venv
+py -3.15 -m venv .venv
 .venv\Scripts\Activate.ps1
 ```
 
@@ -80,15 +80,21 @@ schema versioning repository, gunakan Alembic sebagai langkah database setup.
 
 ### 6. Jalankan backend
 
+Development (restart otomatis saat kode berubah):
+
 ```powershell
 uvicorn app.main:app --reload --port 8000
 ```
 
-Atau:
+Server/produksi — tanpa `--reload` (mode reload memantau file dan tidak
+ditujukan untuk server), dan hanya listen di alamat yang dibutuhkan:
 
 ```powershell
-.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
+uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
+
+`--workers 1`: cache RAM (session upload, cache hasil) ada di memori proses;
+beberapa worker tidak saling berbagi cache tersebut.
 
 Backend tersedia di:
 
@@ -112,18 +118,30 @@ Response:
 }
 ```
 
-Swagger UI:
+Swagger UI (hanya bila `ENABLE_API_DOCS=true` di `.env`; matikan di server):
 
 ```text
 http://127.0.0.1:8000/docs
 ```
+
+### 8. Test & audit dependency
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest
+python -m pip_audit -r requirements.txt
+```
+
+Test (`tests/`) memakai server FDSN palsu, SQLite sementara, dan folder
+storage sementara — tidak butuh BMKG/MySQL dan tidak menyentuh cache asli.
 
 ---
 
 ## Prerequisites
 
 - Git
-- Python 3.11
+- Python 3.15 (versi yang diuji; `requirements.txt` berisi versi paket dari
+  environment tersebut)
 - MySQL Server
 - Credential dan URL FDSN/BMKG untuk workflow yang mengambil data dari BMKG
 
@@ -152,7 +170,7 @@ README.md
 Windows PowerShell:
 
 ```powershell
-py -3.11 -m venv .venv
+py -3.15 -m venv .venv
 .venv\Scripts\Activate.ps1
 ```
 

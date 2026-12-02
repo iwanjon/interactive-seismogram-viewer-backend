@@ -30,6 +30,9 @@ def station_info(
             network,
             station,
         )
+    except ValueError:
+        # Kode network/station tidak valid -> 400 (app.main).
+        raise
     except Exception:
         logger.exception("Station info failed %s.%s", network, station)
         raise HTTPException(

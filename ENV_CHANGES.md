@@ -6,9 +6,8 @@ Files that must stay in sync with the code:
 |---|---|
 | `.env` | Real values, used by the running backend. **Contains secrets, never share.** |
 | `env_example` | Template to copy to `.env` on a new machine (dummy values). |
-| `app/core/config.py` | Reads almost every variable (defaults live here). |
+| `app/core/config.py` | Reads every variable except `DATABASE_URL` (defaults live here). Every value is validated at start-up: a wrong value stops the backend with a message naming the variable. |
 | `app/core/database.py` | Reads `DATABASE_URL`. |
-| `app/main.py` | Reads `CORS_ORIGINS`. |
 
 `Backend Waveform Viewer.env` is an **old copy** (old `BMKG_URL`, no new options). The code
 never reads it. It is not updated; delete it or replace its content with `.env`.
@@ -102,6 +101,18 @@ Memory note: the worst case for uploads is about `MAX_UPLOAD_SESSIONS × MAX_UPL
 (before ObsPy expands them to arrays, which can be several times larger). Lower `MAX_UPLOAD_SESSIONS`
 on a small machine.
 
+### 2b. Added in the second round (security/performance fixes)
+
+| Variable | Default | Valid values | What it does | Used by |
+|---|---|---|---|---|
+| `ENABLE_API_DOCS` | `true` (set to `false` in `.env` and `env_example`) | `true`/`1`/`yes`/`on` = on; anything else = off | `false` turns off `/docs`, `/redoc` and `/openapi.json`, so the list of endpoints is not public. Set `true` on a development machine when you want the interactive docs. | `main.py` |
+| `SPECTROGRAM_MAX_CELLS` | `8000000` | integer ≥ 0 | A spectrogram larger than this (frequency rows × time columns; at 100 Hz roughly ranges over 3 h) is computed in chunks and its frequency rows are reduced to screen resolution (maximum of each group, so peaks stay visible). A 1-day spectrogram used ~1.3 GB RAM, now ~290 MB. Smaller spectrograms are drawn exactly as before. `0` = always full resolution (old behaviour). | `routers/spectrogram.py` |
+
+Also changed in this round: all existing numeric variables are now validated with a minimum
+(for example `MAX_DOWNLOAD_ATTEMPTS ≥ 1`, `PROCESSING_SWEEP_INTERVAL_SECONDS ≥ 1`, every
+`*_MAX_ENTRIES ≥ 1`). Values that worked before still work; values that used to crash later
+(0 entries, text instead of a number) now stop the backend at start-up with a clear message.
+
 ---
 
 ## 3. Complete reference of all backend variables
@@ -114,7 +125,8 @@ Required = no default in code; the backend refuses to start (or fails on first u
 | `DATABASE_URL` | **required** | SQLAlchemy URL. Use the limited user (section 1). |
 | `BMKG_URL` | **required** | Base URL only (section 1). |
 | `BMKG_USERNAME` / `BMKG_PASSWORD` | none | Both → Digest auth. |
-| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174` | Comma separated browser origins. `.env` also lists `https://viewer.example.com`; remove it if that deployment no longer exists. |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174` | Comma separated browser origins. `.env` also lists `https://viewer.example.com`; remove it if that deployment no longer exists. Credentials (cookies) are not allowed cross-origin; the frontend does not use any. |
+| `ENABLE_API_DOCS` | `true` | Section 2b. |
 
 ### Display and cache windows
 | Variable | Default | Notes |
@@ -152,6 +164,7 @@ Required = no default in code; the backend refuses to start (or fails on first u
 | `HVSR_FMIN` / `HVSR_FMAX` | `0.1` / `50` | Hz; fmax is clamped to Nyquist. |
 | `HVSR_REJECTION_ENABLED` | `false` | Window rejection (Cox et al. 2020). |
 | `HVSR_BOUNDED_PEAK_SEARCH` | `false` | New (section 2). |
+| `SPECTROGRAM_MAX_CELLS` | `8000000` | Section 2b. |
 
 ### Limits and partial downloads (new, section 2)
 `PARTIAL_WINDOW_DOWNLOAD`, `MAX_REQUEST_DURATION_SECONDS`, `MAX_CONCURRENT_DOWNLOADS`, `MAX_UPLOAD_BYTES`,

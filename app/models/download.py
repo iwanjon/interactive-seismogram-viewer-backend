@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from app.core.config import MAX_EXPORT_TRACES
@@ -10,7 +12,7 @@ class DownloadTraceRequest(BaseModel):
 
 
 class MiniSeedDownloadRequest(BaseModel):
-    source: str = Field(pattern="^(fdsn|local)$")
+    source: Literal["fdsn", "local"]
     network: str | None = None
     # Daftar dibatasi (MAX_EXPORT_TRACES). Kombinasi stations x channels
     # juga dicek di service saat daftar `traces` kosong.

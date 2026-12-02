@@ -1,4 +1,5 @@
 from app.core.fdsn_client import client
+from app.core.validation import validate_seed_codes
 from obspy import UTCDateTime
 
 
@@ -11,6 +12,9 @@ def get_inventory(
     endtime=None,
     level="channel",
 ):
+    # network/station wajib kode nyata: `station=*` akan meminta metadata
+    # semua station sekaligus dari server FDSN.
+    validate_seed_codes(network, station, location, channel)
     return client.get_stations(
         network=network,
         station=station,

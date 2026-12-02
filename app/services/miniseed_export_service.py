@@ -10,6 +10,10 @@ from app.services.upload_storage import get_stream as get_upload_stream
 from app.services.waveform_provider_service import get_waveform
 
 
+class UploadSessionNotFoundError(LookupError):
+    """Session upload untuk export lokal tidak ada (-> HTTP 404)."""
+
+
 def _location_pattern(location):
     return "*" if not location or location == "--" else location
 
@@ -21,7 +25,7 @@ def load_export_stream(db, request):
             raise ValueError("session_id is required for local source")
         raw_stream = get_upload_stream(request.session_id)
         if raw_stream is None:
-            raise LookupError("Upload session not found")
+            raise UploadSessionNotFoundError("Upload session not found")
 
         requested = request.traces or [
             DownloadTraceRequest(

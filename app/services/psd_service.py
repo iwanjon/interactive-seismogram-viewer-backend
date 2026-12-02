@@ -2,7 +2,6 @@ import base64
 import logging
 import os
 import tempfile
-import threading
 import warnings
 
 from obspy.signal import PPSD

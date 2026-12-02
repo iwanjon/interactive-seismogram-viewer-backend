@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
@@ -16,9 +17,11 @@ logger = logging.getLogger(__name__)
 
 from app.core.config import (
     CACHE_SETTLE_SECONDS,
+    MAX_CONCURRENT_DOWNLOADS,
     MAX_REQUEST_DURATION_SECONDS,
     PARTIAL_WINDOW_DOWNLOAD,
 )
+from app.core.validation import validate_seed_codes
 from app.services.inventory_service import (
     get_inventory as get_fdsn_inventory,
 )
@@ -269,6 +272,7 @@ def get_waveform(
       WaveformDownloadError  → download gagal (auth/timeout/koneksi) dan
                                tidak ada data apa pun yang bisa dikembalikan.
     """
+    validate_seed_codes(network, station, location, channel)
     request_start = _parse_utc(start_time)
     request_end = _parse_utc(end_time)
     _validate_range(request_start, request_end)
@@ -277,40 +281,70 @@ def get_waveform(
 
     is_wildcard = "*" in channel or "?" in channel
 
-    if is_wildcard:
-        # Wildcard adalah SYNTAX selection, BUKAN channel nyata.
-        # Expansion berbasis inventory station → daftar channel
-        # konkret yang tersedia. Setiap channel konkret diproses
-        # lewat jalur cache/download existing (rekursif, non-wildcard).
-        # Cache/database hanya menyimpan channel konkret.
-        channels = _expand_channel_wildcard(
+    # Wildcard adalah SYNTAX selection, BUKAN channel nyata.
+    # Expansion berbasis inventory station → daftar channel konkret yang
+    # tersedia. Cache/database hanya menyimpan channel konkret.
+    channels = (
+        _expand_channel_wildcard(
             db, network, station, location, channel,
             start_time, end_time,
         )
+        if is_wildcard
+        else [channel]
+    )
 
-        combined = Stream()
-        download_error = None
+    # 1. Kumpulkan SEMUA (channel, window) yang belum punya jawaban.
+    jobs = []
+    for concrete_channel in channels:
+        for win_start, win_end in windows:
+            state = _window_state(
+                db, network, station, location, concrete_channel,
+                win_start, win_end, req,
+            )
+            if state == "missing":
+                jobs.append(
+                    _DownloadJob(
+                        concrete_channel, win_start, win_end,
+                        *_effective_range(
+                            win_start, win_end, request_start, request_end
+                        ),
+                    )
+                )
 
-        for concrete_channel in channels:
-            try:
-                combined += get_waveform(
-                    db=db,
-                    network=network,
-                    station=station,
-                    location=location,
-                    channel=concrete_channel,
-                    start_time=start_time,
-                    end_time=end_time,
+    # 2. Download semuanya PARALEL, lalu simpan berurutan (sesi DB tidak
+    #    thread-safe). Hasil per channel dicatat untuk pesan error.
+    failures = {}
+    if jobs:
+        failures = _download_and_store(
+            db, network, station, location, jobs
+        )
+    elif not is_wildcard:
+        logger.info(
+            "CACHE HIT %s.%s %s.%s %s -> %s",
+            network, station, location, channel,
+            start_time, end_time,
+        )
+
+    # 3. Assemble per channel (urutan channel tetap).
+    combined = Stream()
+    download_error = None
+    for concrete_channel in channels:
+        result = _assemble_and_trim(
+            db, network, station, location, concrete_channel,
+            windows, start_time, end_time,
+        )
+        any_window_failed, channel_error = failures.get(
+            concrete_channel, (False, None)
+        )
+
+        if len(result) == 0:
+            if channel_error is not None:
+                exc = WaveformDownloadError(
+                    _download_error_message(channel_error)
                 )
-            except WaveformNoDataError:
-                # Partial: channel ini tidak punya data pada rentang
-                # waktu tsb — jangan menggagalkan seluruh request.
-                logger.warning(
-                    "WILDCARD PARTIAL %s.%s %s.%s tidak ada data",
-                    network, station, location, concrete_channel,
-                )
-                continue
-            except WaveformDownloadError as exc:
+                exc.__cause__ = channel_error
+                if not is_wildcard:
+                    raise exc
                 # Satu channel gagal download: lanjutkan channel lain,
                 # tapi ingat errornya agar tidak dilaporkan sebagai
                 # "tidak ada data" bila hasil akhir kosong.
@@ -320,104 +354,157 @@ def get_waveform(
                     network, station, location, concrete_channel, exc,
                 )
                 continue
-
-        if len(combined) == 0:
-            if download_error is not None:
-                raise download_error
-            raise WaveformNoDataError(
-                f"No waveform data found for "
-                f"{network}.{station}.{location}.{channel} "
-                f"in {start_time} -> {end_time}"
+            if not is_wildcard:
+                raise WaveformNoDataError(
+                    f"No waveform data found for "
+                    f"{network}.{station}.{location}.{concrete_channel} "
+                    f"in {start_time} -> {end_time}"
+                )
+            # Partial: channel ini tidak punya data pada rentang waktu
+            # tsb — jangan menggagalkan seluruh request.
+            logger.warning(
+                "WILDCARD PARTIAL %s.%s %s.%s tidak ada data",
+                network, station, location, concrete_channel,
             )
-
-        # Wildcard: bisa campuran cache/download — dilaporkan sebagai
-        # "download" (mixed dianggap perlu ambil dari BMKG).
-        if with_source:
-            return combined, "download"
-        return combined
-
-    # Cek kelengkapan: setiap jendela sudah punya jawaban (cache permanen,
-    # RAM sementara, atau "tidak ada data")? Tidak ada download.
-    all_windows_complete = _is_channel_fully_cached(
-        db, network, station, location, channel, windows, req
-    )
-
-    if all_windows_complete:
-        logger.info(
-            "CACHE HIT %s.%s %s.%s %s -> %s",
-            network, station, location, channel,
-            start_time, end_time,
-        )
-        stream = _assemble_or_raise(
-            db, network, station, location, channel,
-            windows, start_time, end_time,
-        )
-        if with_source:
-            return stream, "cache"
-        return stream
-
-    # Download jendela yang belum lengkap
-    download_error = None
-    any_window_failed = False
-    for win_start, win_end in windows:
-        state = _window_state(
-            db, network, station, location, channel,
-            win_start, win_end, req,
-        )
-        if state != "missing":
             continue
 
-        eff_start, eff_end, is_full = _effective_range(
-            win_start, win_end, request_start, request_end
-        )
-
-        logger.info(
-            "DOWNLOAD %s %s.%s %s.%s %s -> %s",
-            "WINDOW" if is_full else "PART-OF-WINDOW",
-            network, station, location, channel,
-            eff_start.isoformat(), eff_end.isoformat(),
-        )
-
-        key = _window_key(
-            network, station, location, channel, eff_start, eff_end
-        )
-
-        try:
-            win_stream = download_waveform(
-                network=network,
-                station=station,
-                location=location,
-                channel=channel,
-                start_time=eff_start.isoformat(),
-                end_time=eff_end.isoformat(),
-            )
-        except WaveformNoDataError as exc:
-            any_window_failed = True
-            no_data_cache.put(key, True)
+        if any_window_failed:
             logger.warning(
-                "DOWNLOAD NO DATA %s.%s %s.%s "
-                "%s -> %s: %s",
-                network, station, location, channel,
-                eff_start.isoformat(), eff_end.isoformat(), exc,
+                "DOWNLOAD PARTIAL %s.%s %s.%s — beberapa window gagal "
+                "tetapi ada data yang bisa dikembalikan",
+                network, station, location, concrete_channel,
+            )
+        combined += result
+
+    # Stream sudah di RAM: kembalikan koneksi DB ke pool sebelum caller
+    # melakukan pekerjaan lama (serialisasi JSON, PSD, spectrogram).
+    _release_db_connection(db)
+
+    if len(combined) == 0:
+        # Hanya terjadi untuk wildcard (non-wildcard sudah raise di atas).
+        if download_error is not None:
+            raise download_error
+        raise WaveformNoDataError(
+            f"No waveform data found for "
+            f"{network}.{station}.{location}.{channel} "
+            f"in {start_time} -> {end_time}"
+        )
+
+    if with_source:
+        # Wildcard: bisa campuran cache/download — dilaporkan sebagai
+        # "download" (perilaku lama dipertahankan).
+        source = "download" if (is_wildcard or jobs) else "cache"
+        return combined, source
+    return combined
+
+
+class _DownloadJob:
+    """Satu bagian (channel, window) yang perlu di-download."""
+
+    __slots__ = (
+        "channel", "win_start", "win_end", "eff_start", "eff_end", "is_full",
+    )
+
+    def __init__(self, channel, win_start, win_end, eff_start, eff_end,
+                 is_full):
+        self.channel = channel
+        self.win_start = win_start
+        self.win_end = win_end
+        self.eff_start = eff_start
+        self.eff_end = eff_end
+        self.is_full = is_full
+
+
+# Pool download FDSN bersama (thread dipakai ulang, sehingga Client FDSN
+# per-thread juga dipakai ulang). Jumlah download bersamaan secara global
+# tetap dibatasi MAX_CONCURRENT_DOWNLOADS (semaphore di download_waveform).
+_DOWNLOAD_POOL = ThreadPoolExecutor(
+    max_workers=MAX_CONCURRENT_DOWNLOADS,
+    thread_name_prefix="fdsn-download",
+)
+
+
+def _release_db_connection(db):
+    """
+    Kembalikan koneksi DB ke pool. Session tetap bisa dipakai lagi
+    (koneksi baru diambil otomatis). Tidak ada perubahan yang belum di-commit
+    di sini — save_waveform_window selalu commit sendiri.
+    """
+    try:
+        db.close()
+    except Exception:
+        logger.warning("Gagal melepas koneksi DB", exc_info=True)
+
+
+def _download_one(network, station, location, job):
+    logger.info(
+        "DOWNLOAD %s %s.%s %s.%s %s -> %s",
+        "WINDOW" if job.is_full else "PART-OF-WINDOW",
+        network, station, location, job.channel,
+        job.eff_start.isoformat(), job.eff_end.isoformat(),
+    )
+    return download_waveform(
+        network=network,
+        station=station,
+        location=location,
+        channel=job.channel,
+        start_time=job.eff_start.isoformat(),
+        end_time=job.eff_end.isoformat(),
+    )
+
+
+def _download_and_store(db, network, station, location, jobs):
+    """
+    Download semua job secara paralel; simpan hasilnya di thread ini.
+
+    Koneksi DB dilepas selama download (bisa beberapa menit untuk satu
+    hari data) agar request lain tidak kehabisan koneksi pool.
+
+    Return {channel: (any_window_failed, last_download_error)}.
+    """
+    _release_db_connection(db)
+
+    futures = [
+        (job, _DOWNLOAD_POOL.submit(
+            _download_one, network, station, location, job
+        ))
+        for job in jobs
+    ]
+
+    failures = {}
+    for job, future in futures:
+        key = _window_key(
+            network, station, location, job.channel,
+            job.eff_start, job.eff_end,
+        )
+        failed, last_error = failures.get(job.channel, (False, None))
+        try:
+            win_stream = future.result()
+        except WaveformNoDataError as exc:
+            no_data_cache.put(key, True)
+            failures[job.channel] = (True, last_error)
+            logger.warning(
+                "DOWNLOAD NO DATA %s.%s %s.%s %s -> %s: %s",
+                network, station, location, job.channel,
+                job.eff_start.isoformat(), job.eff_end.isoformat(), exc,
             )
             continue
         except Exception as exc:
-            any_window_failed = True
-            download_error = exc
-            logger.exception(
-                "DOWNLOAD FAILED %s.%s %s.%s "
-                "%s -> %s",
-                network, station, location, channel,
-                eff_start.isoformat(), eff_end.isoformat(),
+            failures[job.channel] = (True, exc)
+            logger.error(
+                "DOWNLOAD FAILED %s.%s %s.%s %s -> %s: %s",
+                network, station, location, job.channel,
+                job.eff_start.isoformat(), job.eff_end.isoformat(),
+                exc, exc_info=exc,
             )
             continue
 
-        if is_full and _is_settled(win_end):
+        if job.is_full and _is_settled(job.win_end):
             save_waveform_window(
                 stream=win_stream,
                 db=db,
-                window_start=win_start,
-                window_end=win_end,
+                window_start=job.win_start,
+                window_end=job.win_end,
             )
         else:
             # Hanya window PENUH yang sudah settled yang boleh masuk cache
@@ -426,67 +513,14 @@ def get_waveform(
             live_window_cache.put(key, win_stream)
             logger.info(
                 "RAM ONLY %s.%s %s.%s %s -> %s (full=%s)",
-                network, station, location, channel,
-                eff_start.isoformat(), eff_end.isoformat(), is_full,
+                network, station, location, job.channel,
+                job.eff_start.isoformat(), job.eff_end.isoformat(),
+                job.is_full,
             )
+        failures.setdefault(job.channel, (failed, last_error))
 
-    result = _assemble_and_trim(
-        db, network, station, location, channel,
-        windows, start_time, end_time,
-    )
+    return failures
 
-    if len(result) == 0:
-        if download_error is not None:
-            raise WaveformDownloadError(
-                _download_error_message(download_error)
-            ) from download_error
-        raise WaveformNoDataError(
-            f"No waveform data found for "
-            f"{network}.{station}.{location}.{channel} "
-            f"in {start_time} -> {end_time}"
-        )
-
-    if any_window_failed:
-        logger.warning(
-            "DOWNLOAD PARTIAL %s.%s %s.%s — beberapa window gagal "
-            "tetapi ada data yang bisa dikembalikan",
-            network, station, location, channel,
-        )
-
-    if with_source:
-        return result, "download"
-    return result
-
-
-def _assemble_or_raise(
-    db,
-    network,
-    station,
-    location,
-    channel,
-    windows,
-    request_start,
-    request_end,
-):
-    """
-    Gabung semua window yang tersedia. Jika hasil akhir kosong
-    (tidak ada cache yang valid dan tidak ada download yang
-    berhasil), raise WaveformNoDataError agar router dapat
-    menghasilkan 404, BUKAN HTTP 200 dengan traces kosong.
-    """
-    stream = _assemble_and_trim(
-        db, network, station, location, channel,
-        windows, request_start, request_end,
-    )
-
-    if len(stream) == 0:
-        raise WaveformNoDataError(
-            f"No waveform data found for "
-            f"{network}.{station}.{location}.{channel} "
-            f"in {request_start} -> {request_end}"
-        )
-
-    return stream
 
 def _assemble_and_trim(
     db,
@@ -577,6 +611,7 @@ def check_waveform_availability(
     tidak ada assembly. Untuk wildcard, semua channel konkret hasil
     expansion harus lengkap.
     """
+    validate_seed_codes(network, station, location, channel)
     request_start = _parse_utc(start_time)
     request_end = _parse_utc(end_time)
     _validate_range(request_start, request_end)

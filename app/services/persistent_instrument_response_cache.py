@@ -2,7 +2,6 @@ import logging
 import os
 import re
 import threading
-from pathlib import Path
 
 from obspy import read_inventory
 
@@ -133,7 +132,9 @@ def resolve_instrument_response(network, station):
     # Fetch FDSN dengan single-flight.
     with _fetch_cond:
         while key in _in_flight:
-            _fetch_cond.wait(timeout=0.5)
+            # Thread yang sedang fetch selalu notify_all() di `finally`,
+            # jadi tidak perlu polling cepat; timeout hanya jaring pengaman.
+            _fetch_cond.wait(timeout=10)
 
             with _fetch_lock:
                 inventory = response_cache.get(cache_key)
