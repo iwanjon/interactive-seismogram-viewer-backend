@@ -3,6 +3,7 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.waveform import WaveformRecord
@@ -66,20 +67,30 @@ def save_waveform_window(
     Simpan SEMUA trace dalam stream sebagai record untuk
     SATU jendela cache (satu jam UTC-aligned).
 
-    Setiap trace mendapatkan satu record DB dengan
-    start_time=window_start, end_time=window_end.
-    File MiniSEED disimpan di STORAGE_DIR.
+    Satu (network, station, location, channel) = SATU file + SATU record,
+    walau datanya terdiri dari beberapa segmen (gap). Sebelumnya tiap
+    segmen menulis ke nama file yang sama (saling menimpa -> hanya segmen
+    terakhir yang selamat) lalu insert ganda melanggar UNIQUE constraint.
+    MiniSEED menyimpan banyak trace dalam satu file; gap tetap terwakili
+    sebagai segmen terpisah dan di-merge saat dibaca.
 
-    Cek-before-insert: kalau record sudah ada, file ditimpa
-    tapi DB row tidak di-duplikasi.
+    File ditulis ke .tmp lalu os.replace (atomic) supaya request lain tidak
+    pernah membaca file setengah jadi. Jika request paralel sudah menyimpan
+    window yang sama (IntegrityError), itu bukan error: data identik sudah ada.
     """
     STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
+    groups = {}
     for trace in stream:
-        network = trace.stats.network or ""
-        station = trace.stats.station or ""
-        location = trace.stats.location or ""
-        channel = trace.stats.channel or ""
+        identity = (
+            trace.stats.network or "",
+            trace.stats.station or "",
+            trace.stats.location or "",
+            trace.stats.channel or "",
+        )
+        groups.setdefault(identity, []).append(trace)
+
+    for (network, station, location, channel), traces in groups.items():
         safe_location = location or "--"
 
         filename = (
@@ -90,6 +101,10 @@ def save_waveform_window(
             f".mseed"
         )
         file_path = STORAGE_DIR / filename
+        tmp_path = STORAGE_DIR / (filename + ".tmp")
+
+        Stream(traces=traces).write(str(tmp_path), format="MSEED")
+        os.replace(str(tmp_path), str(file_path))
 
         existing = (
             db.query(WaveformRecord)
@@ -104,23 +119,29 @@ def save_waveform_window(
             .first()
         )
 
-        trace.write(str(file_path), format="MSEED")
-
         if existing is not None:
             continue
 
-        record = WaveformRecord(
-            network=network,
-            station=station,
-            location=location,
-            channel=channel,
-            start_time=window_start,
-            end_time=window_end,
-            file_path=str(file_path),
+        db.add(
+            WaveformRecord(
+                network=network,
+                station=station,
+                location=location,
+                channel=channel,
+                start_time=window_start,
+                end_time=window_end,
+                file_path=str(file_path),
+            )
         )
-        db.add(record)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        logger.info(
+            "CACHE SAVE window %s sudah disimpan request lain",
+            window_start.isoformat(),
+        )
 
 
 def load_cached_window(

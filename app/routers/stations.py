@@ -30,9 +30,9 @@ def station_info(
             network,
             station,
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Station info failed %s.%s", network, station)
         raise HTTPException(
-            status_code=500,
-            detail=str(exc),
+            status_code=502,
+            detail="Server waveform (FDSN) tidak dapat dihubungi.",
         )

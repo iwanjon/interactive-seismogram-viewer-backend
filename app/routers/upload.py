@@ -1,11 +1,12 @@
 import io
 import logging
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 
 from obspy import read, read_inventory
 from obspy.clients.fdsn.header import FDSNNoDataException
 
+from app.core.config import MAX_STATIONXML_BYTES, MAX_UPLOAD_BYTES
 from app.services.upload_storage import (
     create_session,
     store_stream,
@@ -23,16 +24,43 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/upload", tags=["Upload"])
 
 
+def _read_limited(upload_file, limit):
+    """Baca upload per chunk; hentikan (413) begitu melebihi `limit` byte."""
+    data = bytearray()
+    while True:
+        chunk = upload_file.file.read(1024 * 1024)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > limit:
+            raise HTTPException(
+                413,
+                f"File terlalu besar (maksimum {limit / 1e6:.0f} MB). "
+                "Batas diatur lewat MAX_UPLOAD_BYTES / "
+                "MAX_STATIONXML_BYTES di .env.",
+            )
+    return bytes(data)
+
+
 @router.post("/miniseed")
-async def upload_miniseed(file: UploadFile = File(...)):
-    """Upload satu file MiniSEED, simpan di Local Upload Storage."""
+def upload_miniseed(file: UploadFile = File(...)):
+    """Upload satu file MiniSEED, simpan di Local Upload Storage.
+
+    `def` (bukan `async def`): parsing ObsPy memblok CPU; FastAPI
+    menjalankan endpoint sync di threadpool sehingga event loop (dan
+    request lain) tidak ikut terblok selama file dibaca.
+    """
     logger.info("Upload MiniSEED file=%s", file.filename)
     if not file.filename:
         raise HTTPException(400, "No file provided.")
 
+    contents = _read_limited(file, MAX_UPLOAD_BYTES)
+
     try:
-        contents = await file.read()
-        stream = read(io.BytesIO(contents))
+        # format="MSEED" WAJIB: tanpa format, ObsPy menebak tipe file dan
+        # mencoba `pickle.load` pada upload -> eksekusi kode dari file
+        # yang dikirim user (remote code execution).
+        stream = read(io.BytesIO(contents), format="MSEED")
     except Exception:
         raise HTTPException(
             400, "Failed to read MiniSEED file."
@@ -76,7 +104,7 @@ async def upload_miniseed(file: UploadFile = File(...)):
 
 
 @router.post("/stationxml")
-async def upload_stationxml(
+def upload_stationxml(
     file: UploadFile = File(...),
     session_id: str = Form(...),
 ):
@@ -93,9 +121,15 @@ async def upload_stationxml(
     if not file.filename:
         raise HTTPException(400, "No file provided.")
 
+    contents = _read_limited(file, MAX_STATIONXML_BYTES)
+
     try:
-        contents = await file.read()
-        inventory = read_inventory(contents)
+        # Dibungkus BytesIO + format eksplisit. Memberi `bytes` langsung
+        # ke read_inventory membuatnya diperlakukan sebagai NAMA FILE/URL:
+        # upload berisi path (atau URL) akan dibuka/diunduh oleh server.
+        inventory = read_inventory(
+            io.BytesIO(contents), format="STATIONXML"
+        )
     except Exception:
         raise HTTPException(
             400, "Failed to parse StationXML file."
@@ -175,7 +209,7 @@ def validate_stationxml(session_id: str):
 @router.get("/{session_id}/waveform")
 def get_upload_waveform(
     session_id: str,
-    max_points: int | None = None,
+    max_points: int | None = Query(default=None, ge=1, le=1_000_000),
 ):
     """Ambil waveform display dari session upload.
     Menggunakan stream_to_json() yang sama dengan FDSN —

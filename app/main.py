@@ -3,8 +3,15 @@ import os
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from app.core.logging_config import setup_logging
+from app.core.config import MAX_STATIONXML_BYTES, MAX_UPLOAD_BYTES
+from app.services.waveform_service import (
+    RequestTooLargeError,
+    WaveformDownloadError,
+    WaveformNoDataError,
+)
 from app.routers.stations import router as station_router
 from app.routers.waveform import router as waveform_router
 from app.routers.processing import router as processing_router
@@ -46,6 +53,10 @@ cors_origins_str = os.getenv(
 )
 origins = [origin.strip() for origin in cors_origins_str.split(",")]
 
+# JSON waveform ~4-5 MB per trace (jutaan karakter timestamp) -> ~0.6 MB
+# setelah gzip. Ditambahkan SEBELUM CORS agar CORS tetap lapisan terluar.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -66,16 +77,72 @@ app.include_router(psd_router)
 app.include_router(hvsr_router)
 
 
+@app.middleware("http")
+async def reject_oversized_uploads(request: Request, call_next):
+    """
+    Tolak upload yang jelas terlalu besar dari header Content-Length,
+    SEBELUM body dibaca/ditulis ke disk sementara. (Pengecekan per-chunk
+    di router tetap berlaku untuk request tanpa Content-Length.)
+    """
+    if request.method == "POST" and request.url.path.startswith(
+        "/api/upload"
+    ):
+        declared = request.headers.get("content-length")
+        limit = max(MAX_UPLOAD_BYTES, MAX_STATIONXML_BYTES) + 1_000_000
+        if declared and declared.isdigit() and int(declared) > limit:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "detail": (
+                        "File terlalu besar (maksimum "
+                        f"{limit / 1e6:.0f} MB). Batas diatur lewat "
+                        "MAX_UPLOAD_BYTES di .env."
+                    )
+                },
+            )
+    return await call_next(request)
+
+
+@app.exception_handler(RequestTooLargeError)
+async def request_too_large_handler(
+    request: Request, exc: RequestTooLargeError
+):
+    """Request melebihi batas yang dikonfigurasi -> 400 dengan pesan jelas."""
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(WaveformNoDataError)
+async def waveform_no_data_handler(request: Request, exc: WaveformNoDataError):
+    """Server FDSN menjawab 'tidak ada data' -> 404 (bukan 500)."""
+    return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+
+@app.exception_handler(WaveformDownloadError)
+async def waveform_download_handler(request: Request, exc: WaveformDownloadError):
+    """Download dari server FDSN gagal (auth/timeout/koneksi) -> 502."""
+    logger.error(
+        "Upstream FDSN error %s %s: %s",
+        request.method, request.url.path, exc,
+    )
+    return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    """Log exception tak terduga (500) + kembalikan error ke frontend."""
+    """
+    Log exception tak terduga (500). Detail internal (SQL, path, dsb)
+    hanya masuk log backend — TIDAK dikirim ke client.
+    """
     logger.exception(
         "Unhandled error %s %s: %s",
         request.method,
         request.url.path,
         exc,
     )
-    return JSONResponse(status_code=500, content={"detail": str(exc)})
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error. See backend log."},
+    )
 
 
 @app.on_event("startup")
@@ -84,32 +151,50 @@ async def startup_processing_cache_sweep():
 
     from app.core.config import PROCESSING_SWEEP_INTERVAL_SECONDS
     from app.services.processing_cache import processing_cache
+    from app.services.upload_storage import sweep_sessions
     from app.services.ttl_cache import (
         psd_cache,
         spectrogram_cache,
         hvsr_cache,
+        live_window_cache,
+        no_data_cache,
     )
 
     async def sweep_loop():
         while True:
             await asyncio.sleep(PROCESSING_SWEEP_INTERVAL_SECONDS)
-            removed = processing_cache.sweep()
-            if removed:
-                logger.info(
-                    "[CACHE SWEEP] Removed %d expired entries",
-                    removed,
-                )
-            removed_psd = psd_cache.sweep()
-            removed_spec = spectrogram_cache.sweep()
-            removed_hvsr = hvsr_cache.sweep()
-            if removed_psd or removed_spec or removed_hvsr:
-                logger.info(
-                    "[CACHE SWEEP] Removed PSD=%d spectrogram=%d "
-                    "hvsr=%d",
-                    removed_psd,
-                    removed_spec,
-                    removed_hvsr,
-                )
+            # Satu error sweep tidak boleh mematikan task ini selamanya
+            # (cache akan tumbuh tanpa dibersihkan).
+            try:
+                removed = processing_cache.sweep()
+                if removed:
+                    logger.info(
+                        "[CACHE SWEEP] Removed %d expired entries",
+                        removed,
+                    )
+                removed_psd = psd_cache.sweep()
+                removed_spec = spectrogram_cache.sweep()
+                removed_hvsr = hvsr_cache.sweep()
+                live_window_cache.sweep()
+                no_data_cache.sweep()
+                expired_sessions = sweep_sessions()
+                if expired_sessions:
+                    logger.info(
+                        "[CACHE SWEEP] Removed %d idle upload sessions",
+                        expired_sessions,
+                    )
+                if removed_psd or removed_spec or removed_hvsr:
+                    logger.info(
+                        "[CACHE SWEEP] Removed PSD=%d spectrogram=%d "
+                        "hvsr=%d",
+                        removed_psd,
+                        removed_spec,
+                        removed_hvsr,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[CACHE SWEEP] Error — lanjut siklus berikut")
 
     asyncio.create_task(sweep_loop())
 

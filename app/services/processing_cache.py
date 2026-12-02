@@ -1,4 +1,5 @@
 import hashlib
+import threading
 import time
 from collections import OrderedDict
 
@@ -8,6 +9,7 @@ from app.core.config import (
     PROCESSING_CACHE_TTL_SECONDS,
     PROCESSING_CACHE_MAX_ENTRIES,
     PROCESSING_CACHE_MAX_SIZE_BYTES,
+    PROCESSING_CACHE_MAX_TOTAL_BYTES,
 )
 
 
@@ -52,7 +54,7 @@ class ProcessingCache:
     full-resolution ObsPy Stream hasil akhir untuk satu trace/channel.
 
     In-process memory (OrderedDict), bukan Redis.
-    TTL + LRU + batas ukuran entry.
+    TTL + LRU + batas ukuran per entry DAN total ukuran seluruh cache.
     """
 
     def __init__(
@@ -60,11 +62,17 @@ class ProcessingCache:
         ttl=PROCESSING_CACHE_TTL_SECONDS,
         max_entries=PROCESSING_CACHE_MAX_ENTRIES,
         max_size_bytes=PROCESSING_CACHE_MAX_SIZE_BYTES,
+        max_total_bytes=PROCESSING_CACHE_MAX_TOTAL_BYTES,
     ):
         self._cache = OrderedDict()
         self._ttl = ttl
         self._max_entries = max_entries
         self._max_size_bytes = max_size_bytes
+        self._max_total_bytes = max_total_bytes
+        self._total_bytes = 0
+        # Thread-safe: endpoint sync berjalan di threadpool, sweep di
+        # event loop. RLock karena get() memanggil has().
+        self._lock = threading.RLock()
 
     @staticmethod
     def make_key(
@@ -75,8 +83,14 @@ class ProcessingCache:
         start_time,
         end_time,
         operations,
+        scope="",
     ):
+        # `scope` memisahkan sumber data: untuk Local upload berisi
+        # "<session_id>:<revision>" (revision naik saat MiniSEED/StationXML
+        # session berubah). Tanpa ini, dua upload berbeda dengan identity &
+        # waktu yang sama saling memakai hasil cache.
         raw = "|".join([
+            scope or "",
             network,
             station,
             location,
@@ -89,52 +103,72 @@ class ProcessingCache:
         ])
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def _drop(self, key):
+        entry = self._cache.pop(key, None)
+        if entry is not None:
+            self._total_bytes -= entry["size"]
+
     def has(self, key):
-        if key not in self._cache:
-            return False
-        entry = self._cache[key]
-        if time.time() - entry["created_at"] > self._ttl:
-            del self._cache[key]
-            return False
-        self._cache.move_to_end(key)
-        return True
-
-    def get(self, key):
-        if not self.has(key):
-            return None
-        return self._cache[key]["stream"]
-
-    def put(self, key, stream):
-        if self.has(key):
+        with self._lock:
+            if key not in self._cache:
+                return False
+            entry = self._cache[key]
+            if time.time() - entry["created_at"] > self._ttl:
+                self._drop(key)
+                return False
+            self._cache.move_to_end(key)
             return True
 
-        size = sum(trace.data.nbytes for trace in stream)
-        if size > self._max_size_bytes:
-            return False
+    def get(self, key):
+        with self._lock:
+            if not self.has(key):
+                return None
+            return self._cache[key]["stream"]
 
-        while len(self._cache) >= self._max_entries:
-            self._cache.popitem(last=False)
+    def put(self, key, stream):
+        with self._lock:
+            if self.has(key):
+                return True
 
-        self._cache[key] = {
-            "stream": stream,
-            "created_at": time.time(),
-        }
-        self._cache.move_to_end(key)
-        return True
+            size = sum(trace.data.nbytes for trace in stream)
+            if size > self._max_size_bytes:
+                return False
+            if size > self._max_total_bytes:
+                return False
+
+            # Buang entry terlama sampai jumlah DAN total byte muat.
+            while self._cache and (
+                len(self._cache) >= self._max_entries
+                or self._total_bytes + size > self._max_total_bytes
+            ):
+                oldest = next(iter(self._cache))
+                self._drop(oldest)
+
+            self._cache[key] = {
+                "stream": stream,
+                "created_at": time.time(),
+                "size": size,
+            }
+            self._total_bytes += size
+            self._cache.move_to_end(key)
+            return True
 
     def sweep(self):
-        now = time.time()
-        expired = [
-            k
-            for k, v in self._cache.items()
-            if now - v["created_at"] > self._ttl
-        ]
-        for k in expired:
-            del self._cache[k]
-        return len(expired)
+        with self._lock:
+            now = time.time()
+            expired = [
+                k
+                for k, v in self._cache.items()
+                if now - v["created_at"] > self._ttl
+            ]
+            for k in expired:
+                self._drop(k)
+            return len(expired)
 
     def clear(self):
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
+            self._total_bytes = 0
 
 
 # Singleton — satu instance untuk seluruh backend.
@@ -143,4 +177,5 @@ processing_cache = ProcessingCache(
     ttl=PROCESSING_CACHE_TTL_SECONDS,
     max_entries=PROCESSING_CACHE_MAX_ENTRIES,
     max_size_bytes=PROCESSING_CACHE_MAX_SIZE_BYTES,
+    max_total_bytes=PROCESSING_CACHE_MAX_TOTAL_BYTES,
 )

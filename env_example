@@ -1,12 +1,66 @@
+# Pakai user MySQL TERBATAS (hanya database seisviewer), bukan root. Buat:
+#   CREATE USER 'seisviewer_app'@'localhost' IDENTIFIED BY '<password-kuat>';
+#   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX,
+#         REFERENCES ON seisviewer.* TO 'seisviewer_app'@'localhost';
+# (CREATE/ALTER/DROP/INDEX/REFERENCES hanya dibutuhkan untuk alembic.)
 DATABASE_URL=mysql+pymysql://aa:aa@localhost:33/seisv
-BMKG_URL=hgo.id
+# BASE URL saja (scheme://host:port). JANGAN isi path /fdsnws/.../queryauth:
+# ObsPy menambahkannya sendiri dan memakai Digest auth otomatis
+# dengan BMKG_USERNAME / BMKG_PASSWORD.
+BMKG_URL=http://host.example:8081
 BMKG_USERNAME=b
 BMKG_PASSWORD=in
 MAX_DISPLAY_POINTS=150000
 CACHE_WINDOW_SECONDS=3600
 HOURLY_CACHE_CLEAR_TIME=00:00
-CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://22.9.18.14:9999
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,https://viewer.example.com
 
+
+# --- Cache window waveform (BARU, 2026-12-02) ---
+# Window baru disimpan PERMANEN (disk + MySQL) hanya jika sudah berakhir
+# lebih dari N detik. Window yang lebih baru hanya ditahan di RAM, karena
+# datanya bisa belum lengkap di server. Integer >= 0. 0 = simpan langsung
+# (perilaku lama, berisiko menyimpan data parsial sebagai "lengkap").
+CACHE_SETTLE_SECONDS=3600
+# Data yang hanya ditahan di RAM (window yang belum settled, dan bagian
+# window yang diminta, lihat PARTIAL_WINDOW_DOWNLOAD): TTL (detik, >= 0) dan
+# jumlah entry (>= 1). Cukup agar fase download -> load -> spectrogram/PSD
+# tidak mengunduh ulang.
+LIVE_WINDOW_CACHE_TTL_SECONDS=300
+LIVE_WINDOW_CACHE_MAX_ENTRIES=200
+# true = download HANYA bagian window yang diminta (tampilan 5 menit tidak
+# lagi mengunduh 1 jam penuh). Cache permanen (disk + MySQL) hanya diisi
+# oleh window PENUH yang sudah settled. false = selalu download 1 window penuh.
+# Nilai true: true/1/yes/on (huruf besar-kecil bebas); selain itu = false.
+PARTIAL_WINDOW_DOWNLOAD=true
+# Hasil "server tidak punya data" diingat agar channel kosong tidak diminta
+# ulang di setiap load: TTL (detik, >= 0; 0 = tidak diingat), entry (>= 1).
+NO_DATA_CACHE_TTL_SECONDS=120
+NO_DATA_CACHE_MAX_ENTRIES=500
+# HVSR: true = pencarian peak dibatasi fp/2..2*fp (heuristic aplikasi, BUKAN
+# metode baku, mengubah nilai peak/fn). false = standar hvsrpy (default).
+# Nilai true: true/1/yes/on (huruf besar-kecil bebas); selain itu = false.
+HVSR_BOUNDED_PEAK_SEARCH=false
+
+# --- Batas penggunaan (BARU, 2026-12-02) ---
+# Tanpa login, batas ini melindungi dari request yang tidak sengaja atau
+# berlebihan. Semua integer; pesan error menyebut variabel yang relevan.
+# Rentang waktu maksimum SATU request waveform, detik (>= 1). 86400 = 1 hari.
+MAX_REQUEST_DURATION_SECONDS=86400
+# Jumlah download FDSN yang boleh berjalan bersamaan (>= 1).
+MAX_CONCURRENT_DOWNLOADS=8
+# Ukuran maksimum upload MiniSEED / StationXML, byte (>= 1).
+MAX_UPLOAD_BYTES=200000000
+MAX_STATIONXML_BYTES=50000000
+# Jumlah session upload di RAM (>= 1); yang paling lama tidak dipakai dibuang
+# bila penuh. Session idle lebih dari TTL (detik, >= 60) dihapus otomatis.
+MAX_UPLOAD_SESSIONS=10
+UPLOAD_SESSION_TTL_SECONDS=21600
+# Total ukuran ProcessingCache, byte (>= 1). PROCESSING_CACHE_MAX_SIZE_BYTES
+# di bawah hanya membatasi SATU entry.
+PROCESSING_CACHE_MAX_TOTAL_BYTES=1000000000
+# Jumlah trace maksimum dalam satu export MiniSEED (>= 1).
+MAX_EXPORT_TRACES=500
 
 # --- Konfigurasi operasional ---
 # Timeout request FDSN/BMKG (detik).

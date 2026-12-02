@@ -1,5 +1,7 @@
 from pydantic import BaseModel, Field
 
+from app.core.config import MAX_EXPORT_TRACES
+
 
 class DownloadTraceRequest(BaseModel):
     station: str
@@ -10,10 +12,14 @@ class DownloadTraceRequest(BaseModel):
 class MiniSeedDownloadRequest(BaseModel):
     source: str = Field(pattern="^(fdsn|local)$")
     network: str | None = None
-    stations: list[str] = []
+    # Daftar dibatasi (MAX_EXPORT_TRACES). Kombinasi stations x channels
+    # juga dicek di service saat daftar `traces` kosong.
+    stations: list[str] = Field(default=[], max_length=MAX_EXPORT_TRACES)
     location: str = "*"
-    channels: list[str] = []
-    traces: list[DownloadTraceRequest] = []
+    channels: list[str] = Field(default=[], max_length=MAX_EXPORT_TRACES)
+    traces: list[DownloadTraceRequest] = Field(
+        default=[], max_length=MAX_EXPORT_TRACES
+    )
     start_time: str | None = None
     end_time: str | None = None
     trim_start: str | None = None

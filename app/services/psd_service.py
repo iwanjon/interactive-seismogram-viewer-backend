@@ -3,6 +3,7 @@ import logging
 import os
 import tempfile
 import threading
+import warnings
 
 from obspy.signal import PPSD
 
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
 # PSD paralel (mis. SHE/SHN/SHZ) memanggil PPSD.plot() bersamaan →
 # plt.figure()/plt.savefig()/plt.close() di thread berbeda bisa
 # menghasilkan PNG blank/parsial. Lock ini menserialkan tahap plot.
-_PLOT_LOCK = threading.Lock()
+from app.services.plot_lock import PLOT_LOCK as _PLOT_LOCK  # noqa: E402
 
 
 def compute_psd_image(
@@ -64,9 +65,29 @@ def compute_psd_image(
         skip_on_gaps=True,
     )
 
-    ppsd.add(trace)
+    # ObsPy tidak melempar error bila response tidak cocok / segmen
+    # dilewati; ia hanya mengeluarkan warning dan tidak memproses segmen.
+    # Tangkap warning itu agar penyebab sebenarnya bisa dilaporkan.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ppsd.add(trace)
 
     if not ppsd.times_processed:
+        if duration >= ppsd_length:
+            messages = [" ".join(str(w.message).split()) for w in caught]
+            detail = next(
+                (m for m in messages if "response" in m.lower()),
+                messages[0] if messages else "tidak ada keterangan",
+            )[:220]
+            logger.warning(
+                "PSD no valid segment for %s: %s", trace.id, detail
+            )
+            raise ValueError(
+                f"PSD tidak dapat dihitung untuk {trace.id}: tidak ada "
+                f"segmen {ppsd_length:.0f}s yang valid. Penyebab umum: "
+                "response instrumen tidak cocok dengan trace ini, atau "
+                f"gap data. Detail ObsPy: {detail}"
+            )
         raise ValueError(
             f"Waveform terlalu pendek untuk PSD "
             f"(minimal {ppsd_length}s)."

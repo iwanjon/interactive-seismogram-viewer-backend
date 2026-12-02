@@ -138,6 +138,7 @@ def process_waveform_per_channel(
                 start_time=trace_cache_info["start_time"],
                 end_time=trace_cache_info["end_time"],
                 operations=operations,
+                scope=cache_info.get("scope", ""),
             )
             cached = processing_cache.get(final_key)
             if cached is not None:

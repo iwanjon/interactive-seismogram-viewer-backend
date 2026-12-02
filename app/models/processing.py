@@ -21,7 +21,8 @@ class FilterOperation(BaseModel):
     freqmin: float | None = None
     freqmax: float | None = None
 
-    corners: int = 4
+    # corners tak terbatas membuat filter sangat mahal/tidak stabil.
+    corners: int = Field(default=4, ge=1, le=16)
     zerophase: bool = True
 
 class InstrumentCorrectionOperation(BaseModel):
@@ -59,7 +60,8 @@ class ProcessRequest(BaseModel):
     start_time: str
     end_time: str
 
-    operations: list[Operation] = []
+    # Batas jumlah operasi per request (UI praktis memakai 1-3).
+    operations: list[Operation] = Field(default=[], max_length=10)
 
     # Time Bucket decimation (temporal-order min/max).
     # Dipakai sebagai langkah PALING AKHIR setelah seluruh
@@ -68,7 +70,9 @@ class ProcessRequest(BaseModel):
     # Nilai = jumlah bucket yang ditargetkan (setiap bucket
     # menghasilkan hingga 2 titik output). None = tanpa
     # decimation.
-    max_points: int | None = None
+    # >= 1 (0 dulu menyebabkan ZeroDivisionError); batas atas mencegah
+    # permintaan "decimation praktis mati".
+    max_points: int | None = Field(default=None, ge=1, le=1_000_000)
 
     # Optional: session_id untuk data dari Local File Viewer.
     # Jika diisi, backend mengambil waveform dari

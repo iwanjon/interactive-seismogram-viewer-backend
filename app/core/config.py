@@ -171,6 +171,92 @@ HVSR_REJECTION_ENABLED = (
     in ("1", "true", "yes", "on")
 )
 
+# Pencarian peak HVSR dibatasi di sekitar fp (fp/2 .. 2*fp). Ini heuristic
+# internal aplikasi (BUKAN metode baku hvsrpy/SESAME) dan mengubah nilai
+# peak/fn. Default OFF = perilaku standar hvsrpy (full spectrum).
+HVSR_BOUNDED_PEAK_SEARCH = (
+    os.getenv("HVSR_BOUNDED_PEAK_SEARCH", "false").lower()
+    in ("1", "true", "yes", "on")
+)
+
+# --- Cache window waveform (konsistensi data) ---
+# Window baru boleh disimpan PERMANEN ke disk/DB hanya jika sudah
+# berakhir lebih dari CACHE_SETTLE_SECONDS yang lalu. Window yang masih
+# berjalan / baru selesai bisa belum lengkap di server (data masih
+# masuk atau terlambat); menyimpannya permanen membuat data parsial
+# dianggap lengkap sampai cleanup harian.
+def _int_env(name, default, minimum):
+    """Baca integer dari env dengan batas minimum; error jelas jika salah."""
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(
+            f"{name} harus berupa bilangan bulat, ditemukan: {raw!r}"
+        ) from None
+    if value < minimum:
+        raise ValueError(
+            f"{name} harus >= {minimum}, ditemukan: {value}"
+        )
+    return value
+
+
+CACHE_SETTLE_SECONDS = _int_env("CACHE_SETTLE_SECONDS", 3600, 0)
+
+# Window yang belum "settled" hanya ditahan di RAM sebentar supaya fase
+# download -> load di frontend tidak mengunduh dua kali.
+LIVE_WINDOW_CACHE_TTL_SECONDS = _int_env(
+    "LIVE_WINDOW_CACHE_TTL_SECONDS", 300, 0
+)
+LIVE_WINDOW_CACHE_MAX_ENTRIES = _int_env(
+    "LIVE_WINDOW_CACHE_MAX_ENTRIES", 200, 1
+)
+
+# Download hanya bagian window yang diminta (bukan satu jam penuh) bila
+# request tidak menutup seluruh window. Hasilnya hanya ditahan di RAM
+# (live cache); cache permanen (disk + MySQL) hanya diisi untuk window
+# PENUH yang sudah settled. false = perilaku lama (selalu download satu
+# window penuh, mis. 1 jam untuk tampilan 5 menit).
+PARTIAL_WINDOW_DOWNLOAD = (
+    os.getenv("PARTIAL_WINDOW_DOWNLOAD", "true").lower()
+    in ("1", "true", "yes", "on")
+)
+
+# --- Batas penggunaan (tanpa login, batas ini melindungi dari request
+# yang tidak sengaja/berlebihan) ---
+# Rentang waktu maksimum SATU request waveform (detik). Default 1 hari.
+MAX_REQUEST_DURATION_SECONDS = _int_env(
+    "MAX_REQUEST_DURATION_SECONDS", 86400, 1
+)
+# Jumlah download FDSN yang boleh berjalan bersamaan (melindungi server
+# FDSN dan thread backend).
+MAX_CONCURRENT_DOWNLOADS = _int_env("MAX_CONCURRENT_DOWNLOADS", 8, 1)
+# Ukuran maksimum upload MiniSEED / StationXML (byte).
+MAX_UPLOAD_BYTES = _int_env("MAX_UPLOAD_BYTES", 200_000_000, 1)
+MAX_STATIONXML_BYTES = _int_env("MAX_STATIONXML_BYTES", 50_000_000, 1)
+# Jumlah session upload di RAM; yang paling lama tidak dipakai dibuang
+# bila penuh. Session yang idle lebih dari TTL (detik) dihapus.
+MAX_UPLOAD_SESSIONS = _int_env("MAX_UPLOAD_SESSIONS", 10, 1)
+UPLOAD_SESSION_TTL_SECONDS = _int_env(
+    "UPLOAD_SESSION_TTL_SECONDS", 21600, 60
+)
+# Total ukuran ProcessingCache (byte). PROCESSING_CACHE_MAX_SIZE_BYTES
+# hanya membatasi SATU entry.
+PROCESSING_CACHE_MAX_TOTAL_BYTES = _int_env(
+    "PROCESSING_CACHE_MAX_TOTAL_BYTES", 1_000_000_000, 1
+)
+# Jumlah trace maksimum dalam satu export MiniSEED.
+MAX_EXPORT_TRACES = _int_env("MAX_EXPORT_TRACES", 500, 1)
+
+# Hasil "server tidak punya data" diingat sebentar agar channel kosong
+# tidak diminta ulang ke server di setiap load.
+NO_DATA_CACHE_TTL_SECONDS = _int_env(
+    "NO_DATA_CACHE_TTL_SECONDS", 120, 0
+)
+NO_DATA_CACHE_MAX_ENTRIES = _int_env(
+    "NO_DATA_CACHE_MAX_ENTRIES", 500, 1
+)
+
 # Cache hasil HVSR (RAM-only, ephemeral).
 HVSR_CACHE_TTL_SECONDS = int(
     os.getenv("HVSR_CACHE_TTL_SECONDS", "300")

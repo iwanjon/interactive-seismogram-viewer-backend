@@ -10,9 +10,13 @@ from app.core.config import (
     HVSR_FMIN,
     HVSR_FMAX,
     HVSR_REJECTION_ENABLED,
+    HVSR_BOUNDED_PEAK_SEARCH,
 )
 from app.services.waveform_provider_service import get_waveform
-from app.services.waveform_service import WaveformNoDataError
+from app.services.waveform_service import (
+    WaveformDownloadError,
+    WaveformNoDataError,
+)
 from app.services.hvsr_service import compute_hvsr_result
 from app.services.ttl_cache import make_cache_key, hvsr_cache
 from app.services.upload_storage import (
@@ -169,7 +173,7 @@ def get_hvsr(
             channel_n, channel_e, channel_z,
             start_time, end_time, trim_start, trim_end, session_id,
             HVSR_WINDOW_SECONDS, HVSR_FMIN, HVSR_FMAX,
-            HVSR_REJECTION_ENABLED,
+            HVSR_REJECTION_ENABLED, HVSR_BOUNDED_PEAK_SEARCH,
         )
         cached = hvsr_cache.get(cache_key)
         if cached is not None:
@@ -222,9 +226,14 @@ def get_hvsr(
         raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise
-    except Exception as exc:
+    except WaveformDownloadError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except Exception:
         logger.exception(
             "HVSR failed %s.%s [%s, %s, %s]",
             network, station, channel_n, channel_e, channel_z,
         )
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error. See backend log.",
+        )

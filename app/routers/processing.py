@@ -11,6 +11,7 @@ from app.services.processing_service import (
 )
 from app.services.waveform_service import (
     trace_to_json,
+    WaveformDownloadError,
     WaveformNoDataError,
 )
 
@@ -19,6 +20,7 @@ from app.services.waveform_provider_service import (
 )
 from app.services.upload_storage import get_stream as get_upload_stream
 from app.services.upload_storage import get_inventory as get_upload_inventory
+from app.services.upload_storage import get_revision as get_upload_revision
 from app.services.persistent_instrument_response_cache import (
     resolve_instrument_response,
 )
@@ -118,6 +120,15 @@ def process(
             "station": request.station,
             "start_time": request.start_time,
             "end_time": request.end_time,
+            # Pisahkan cache per sumber data: Local upload memakai
+            # "<session_id>:<revision>" agar dua upload berbeda (atau
+            # upload yang diperbarui) tidak berbagi hasil cache.
+            "scope": (
+                f"{request.session_id}:"
+                f"{get_upload_revision(request.session_id)}"
+                if request.session_id
+                else "fdsn"
+            ),
         }
 
         # Sequential Per-Channel: process_waveform_per_channel()
@@ -147,6 +158,11 @@ def process(
             "traces": response_traces,
         }
 
+    except HTTPException:
+        # HTTPException yang sengaja dilempar (mis. 404 session upload)
+        # harus diteruskan apa adanya, bukan berubah menjadi 500.
+        raise
+
     except WaveformNoDataError as exc:
         logger.exception(
             "Processing no data %s.%s (%s -> %s)",
@@ -155,6 +171,12 @@ def process(
         )
         raise HTTPException(
             status_code=404,
+            detail=str(exc),
+        )
+
+    except WaveformDownloadError as exc:
+        raise HTTPException(
+            status_code=502,
             detail=str(exc),
         )
 
@@ -181,5 +203,5 @@ def process(
         )
         raise HTTPException(
             status_code=500,
-            detail=str(exc),
+            detail="Internal server error. See backend log.",
         )

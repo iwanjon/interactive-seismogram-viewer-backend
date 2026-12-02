@@ -1,6 +1,7 @@
 import logging
 import math
 import socket
+import threading
 import time
 import urllib.error
 
@@ -12,6 +13,7 @@ from obspy.clients.fdsn.header import (
 )
 from app.core.fdsn_client import client
 from app.core.config import (
+    MAX_CONCURRENT_DOWNLOADS,
     MAX_DISPLAY_POINTS,
     MAX_DOWNLOAD_ATTEMPTS,
     RETRY_DELAY_SECONDS,
@@ -20,9 +22,28 @@ from app.models.processing import TraceResponse
 
 logger = logging.getLogger(__name__)
 
+_DOWNLOAD_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_DOWNLOADS)
+
 
 class WaveformNoDataError(Exception):
     pass
+
+
+class RequestTooLargeError(ValueError):
+    """
+    Request melebihi batas yang dikonfigurasi (mis. rentang waktu).
+    Subclass ValueError agar router yang sudah menangkap ValueError
+    otomatis menjawab 400 dengan pesan ini.
+    """
+
+
+class WaveformDownloadError(Exception):
+    """
+    Download dari server FDSN GAGAL (auth, timeout, koneksi, server error)
+    — berbeda dari WaveformNoDataError (server menjawab "tidak ada data").
+    Pesannya aman ditampilkan ke user (tanpa detail internal); router
+    memetakannya ke HTTP 502.
+    """
 
 
 # Error transient yang layak dicoba ulang: timeout dan
@@ -73,14 +94,17 @@ def download_waveform(
 
     for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
         try:
-            stream = client.get_waveforms(
-                network=network,
-                station=station,
-                location=location,
-                channel=channel,
-                starttime=starttime,
-                endtime=endtime,
-            )
+            # Batasi jumlah download FDSN paralel (melindungi server FDSN
+            # dan threadpool backend dari banjir request).
+            with _DOWNLOAD_SLOTS:
+                stream = client.get_waveforms(
+                    network=network,
+                    station=station,
+                    location=location,
+                    channel=channel,
+                    starttime=starttime,
+                    endtime=endtime,
+                )
 
             if attempt > 1:
                 logger.info(
@@ -185,6 +209,10 @@ def trace_to_json(trace, max_points=None):
     detail implementasi internal yang tidak mengubah skema
     response.
     """
+    # max_points <= 0 dulu menyebabkan ZeroDivisionError (HTTP 500).
+    if max_points is not None and max_points < 1:
+        raise ValueError("max_points harus >= 1.")
+
     # Assembly mempertahankan gap sebagai masked array supaya operasi
     # processing dapat split() lebih dulu. Response JSON tidak dapat
     # membawa masked value, jadi hanya pada batas serialisasi gap

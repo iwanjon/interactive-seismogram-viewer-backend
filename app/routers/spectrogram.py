@@ -20,6 +20,7 @@ from app.core.database import get_db
 from app.services.waveform_provider_service import get_waveform
 from app.services.upload_storage import get_stream as get_upload_stream
 from app.services.ttl_cache import make_cache_key, spectrogram_cache
+from app.services.plot_lock import PLOT_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -226,57 +227,56 @@ def get_spectrogram(
     # berubah, hanya figure/axes layout. Aspect imshow default
     # ('equal') dipertahankan sehingga sumbu waktu/frekuensi
     # tidak terdistorsi.
-    fig = plt.figure(figsize=(12, 3))
-    ax = fig.add_subplot(111)
+    # matplotlib.pyplot memakai state global dan tidak thread-safe; request
+    # spectrogram paralel (satu per trace) harus diserialkan dengan lock
+    # yang sama dengan PSD/HVSR agar PNG tidak blank/rusak.
+    with PLOT_LOCK:
+        fig = plt.figure(figsize=(12, 3))
+        try:
+            ax = fig.add_subplot(111)
 
-    if _has_masked_gap(trace):
-        _render_gap_aware_spectrogram(
-            ax,
-            trace,
-            wlen,
-        )
-    else:
-        obspy_spectrogram(
-            trace.data,
-            samp_rate=trace.stats.sampling_rate,
-            per_lap=0.5,
-            wlen=wlen,
-            dbscale=True,
-            cmap="viridis",
-            title=(
+            if _has_masked_gap(trace):
+                _render_gap_aware_spectrogram(
+                    ax,
+                    trace,
+                    wlen,
+                )
+            else:
+                obspy_spectrogram(
+                    trace.data,
+                    samp_rate=trace.stats.sampling_rate,
+                    per_lap=0.5,
+                    wlen=wlen,
+                    dbscale=True,
+                    cmap="viridis",
+                    title=(
+                        f"{trace.stats.network}.{trace.stats.station}."
+                        f"{trace.stats.channel}"
+                    ),
+                    show=False,
+                    axes=ax,
+                )
+
+            # Ketika `axes` diteruskan, obspy_spectrogram() mengembalikan
+            # lebih awal dan TIDAK mengatur label sumbu/title. Set ulang
+            # di sini supaya output identik dengan perilaku sebelumnya
+            # (tanpa `axes`), selain ukuran figure yang kini horizontal.
+            # Murni tipografi label (ukuran font/pad), bukan algoritma.
+            ax.tick_params(axis="both", labelsize=6.5, pad=1.5)
+            ax.set_xlabel("Time [s]", fontsize=7.5)
+            ax.set_ylabel("Frequency [Hz]", fontsize=7.5, labelpad=0.5)
+            ax.set_title(
                 f"{trace.stats.network}.{trace.stats.station}."
-                f"{trace.stats.channel}"
-            ),
-            show=False,
-            axes=ax,
-        )
+                f"{trace.stats.channel}",
+                fontsize=9,
+            )
 
-    # Ketika `axes` diteruskan, obspy_spectrogram() mengembalikan
-    # lebih awal dan TIDAK mengatur label sumbu/title. Set ulang
-    # di sini supaya output identik dengan perilaku sebelumnya
-    # (tanpa `axes`), selain ukuran figure yang kini horizontal.
-    #
-    # fontsize/labelpad tick & label sumbu-Y diperkecil supaya
-    # footprint horizontal kolom label frequency (angka + teks
-    # "Frequency [Hz]") lebih sempit. bbox_inches="tight" di
-    # savefig() memotong PNG sesuai bounding box aktual seluruh
-    # elemen, jadi kolom label yang lebih sempit ini langsung
-    # memperbesar proporsi lebar yang dipakai area plot aktual
-    # terhadap total lebar PNG — bukan mengubah data/algoritma
-    # spectrogram sama sekali, murni tipografi label.
-    ax.tick_params(axis="both", labelsize=6.5, pad=1.5)
-    ax.set_xlabel("Time [s]", fontsize=7.5)
-    ax.set_ylabel("Frequency [Hz]", fontsize=7.5, labelpad=0.5)
-    ax.set_title(
-        f"{trace.stats.network}.{trace.stats.station}."
-        f"{trace.stats.channel}",
-        fontsize=9,
-    )
-
-    # 5. Render ke PNG → base64
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
-    plt.close(fig)
+            # 5. Render ke PNG → base64
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
+        finally:
+            # Selalu tutup figure (sebelumnya bocor bila render gagal).
+            plt.close(fig)
 
     buf.seek(0)
     b64 = base64.b64encode(buf.read()).decode()

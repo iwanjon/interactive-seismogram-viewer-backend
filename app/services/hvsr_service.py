@@ -21,8 +21,9 @@ from app.core.config import (
     HVSR_WINDOW_SECONDS,
     HVSR_FMIN,
     HVSR_FMAX,
+    HVSR_BOUNDED_PEAK_SEARCH,
 )
-from app.services.psd_service import _PLOT_LOCK
+from app.services.plot_lock import PLOT_LOCK as _PLOT_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -258,7 +259,10 @@ def compute_hvsr_result(
     except ValueError:
         fp_unbounded = None
 
-    if fp_unbounded is not None:
+    # Hanya aktif jika HVSR_BOUNDED_PEAK_SEARCH=true di .env. Default OFF:
+    # heuristic ini bukan metode baku dan mengubah peak/fn dibanding
+    # perilaku standar hvsrpy.
+    if HVSR_BOUNDED_PEAK_SEARCH and fp_unbounded is not None:
         experiment_search_range = (
             fp_unbounded / _EXPERIMENT_LOW_DIVISOR,
             fp_unbounded * _EXPERIMENT_HIGH_MULTIPLIER,
@@ -299,10 +303,10 @@ def compute_hvsr_result(
     # LOG EKSPERIMEN — catat fp, mean_fn, std_fn, fn_low, fn_high,
     # dan jumlah accepted windows untuk perbandingan opsi A/B/C/D/E.
     logger.info(
-        "HVSR EXPERIMENT D (fp/%.1f - fp*%.1f): "
+        "HVSR bounded_peak_search=%s: "
         "fp=%s mean_fn=%s std_fn=%s fn_low=%s fn_high=%s "
         "n_accepted=%s",
-        _EXPERIMENT_LOW_DIVISOR, _EXPERIMENT_HIGH_MULTIPLIER,
+        HVSR_BOUNDED_PEAK_SEARCH,
         peak_frequency, mean_fn, std_fn, fn_low, fn_high, n_accepted,
     )
 

@@ -3,7 +3,9 @@ from tempfile import SpooledTemporaryFile
 
 from obspy import Stream, UTCDateTime
 
+from app.core.config import MAX_EXPORT_TRACES
 from app.models.download import DownloadTraceRequest
+from app.services.waveform_service import RequestTooLargeError
 from app.services.upload_storage import get_stream as get_upload_stream
 from app.services.waveform_provider_service import get_waveform
 
@@ -60,6 +62,12 @@ def load_export_stream(db, request):
         for station in request.stations
         for ch in request.channels
     ]
+    if len(requested) > MAX_EXPORT_TRACES:
+        raise RequestTooLargeError(
+            f"Export meminta {len(requested)} trace; batas "
+            f"{MAX_EXPORT_TRACES} (MAX_EXPORT_TRACES di .env)."
+        )
+
     selected = Stream()
     for trace_request in requested:
         selected += get_waveform(

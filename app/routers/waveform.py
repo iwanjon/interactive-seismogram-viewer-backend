@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from obspy.clients.fdsn.header import FDSNNoDataException
 
 from app.services.inventory_service import (
@@ -8,8 +8,12 @@ from app.services.inventory_service import (
 )
 from app.services.waveform_service import (
     stream_to_json,
+    WaveformDownloadError,
     WaveformNoDataError,
 )
+
+# Detail 500 hanya ke log backend, tidak ke client.
+INTERNAL_ERROR_DETAIL = "Internal server error. See backend log."
 
 from app.services.waveform_provider_service import (
     get_waveform,
@@ -40,7 +44,7 @@ def get_waveform_endpoint(
     channel: str,
     start_time: str,
     end_time: str,
-    max_points: int | None = None,
+    max_points: int | None = Query(default=None, ge=1, le=1_000_000),
     background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db),
 ):
@@ -98,14 +102,19 @@ def get_waveform_endpoint(
             status_code=400,
             detail=str(error),
         )
-    except Exception as error:
+    except WaveformDownloadError as error:
+        raise HTTPException(
+            status_code=502,
+            detail=str(error),
+        )
+    except Exception:
         logger.exception(
             "Failed to load waveform %s.%s %s %s -> %s",
             network, station, channel, start_time, end_time,
         )
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail=INTERNAL_ERROR_DETAIL,
         )
 
 
@@ -145,14 +154,14 @@ def get_waveform_status(
             status_code=400,
             detail=str(error),
         )
-    except Exception as error:
+    except Exception:
         logger.exception(
             "Failed to check waveform status %s.%s %s %s -> %s",
             network, station, channel, start_time, end_time,
         )
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail=INTERNAL_ERROR_DETAIL,
         )
 
 
@@ -202,14 +211,19 @@ def download_waveform_endpoint(
             status_code=400,
             detail=str(error),
         )
-    except Exception as error:
+    except WaveformDownloadError as error:
+        raise HTTPException(
+            status_code=502,
+            detail=str(error),
+        )
+    except Exception:
         logger.exception(
             "Failed to download waveform %s.%s %s %s -> %s",
             network, station, channel, start_time, end_time,
         )
         raise HTTPException(
             status_code=500,
-            detail=str(error),
+            detail=INTERNAL_ERROR_DETAIL,
         )
 
 @router.get("/channels")
@@ -235,3 +249,11 @@ def get_channels(
         return {
             "channels": []
         }
+    except Exception:
+        logger.exception(
+            "Failed to get channels %s.%s", network, station
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Server waveform (FDSN) tidak dapat dihubungi.",
+        )

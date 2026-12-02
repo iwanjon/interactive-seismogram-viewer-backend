@@ -8,7 +8,10 @@ from obspy import UTCDateTime
 from app.core.database import get_db
 from app.core.config import PPSD_LENGTH_SECONDS, PPSD_OVERLAP
 from app.services.waveform_provider_service import get_waveform
-from app.services.waveform_service import WaveformNoDataError
+from app.services.waveform_service import (
+    WaveformDownloadError,
+    WaveformNoDataError,
+)
 from app.services.persistent_instrument_response_cache import (
     resolve_instrument_response,
 )
@@ -17,6 +20,7 @@ from app.services.ttl_cache import make_cache_key, psd_cache
 from app.services.upload_storage import (
     get_stream as get_upload_stream,
     get_inventory as get_upload_inventory,
+    get_revision as get_upload_revision,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,6 +138,9 @@ def get_psd(
             network, station, location, channel,
             start_time, end_time, trim_start, trim_end, session_id,
             PPSD_LENGTH_SECONDS, PPSD_OVERLAP,
+            # StationXML session bisa diganti: revisi masuk key supaya
+            # PSD lama (response lama) tidak dipakai ulang.
+            get_upload_revision(session_id) if session_id else "",
         )
         cached = psd_cache.get(cache_key)
         if cached is not None:
@@ -176,9 +183,14 @@ def get_psd(
         raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
         raise
-    except Exception as exc:
+    except WaveformDownloadError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    except Exception:
         logger.exception(
             "PSD failed %s.%s %s %s -> %s",
             network, station, channel, start_time, end_time,
         )
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(
+            status_code=500,
+            detail="Internal server error. See backend log.",
+        )
